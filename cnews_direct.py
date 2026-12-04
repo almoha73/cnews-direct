@@ -91,6 +91,7 @@ class PersistentFetcher:
         self.timeout = timeout
         self._lock = threading.Lock()
         self._conns = {}
+        self._no_gzip = set()
         self._ssl_ctx = ssl.create_default_context()
         try:
             # Avoid oversized multi-packet Post-Quantum (ML-KEM) TLS 1.3 ClientHello on Wi-Fi
@@ -131,10 +132,15 @@ class PersistentFetcher:
         if parsed.query:
             path = f"{path}?{parsed.query}"
 
+        gzip_key = (host, parsed.path.rsplit("/", 1)[-1])
+        is_binary_media = parsed.path.endswith((".mp4", ".m4s", ".ts", ".mp3"))
+        with self._lock:
+            use_gzip = (not is_binary_media) and (gzip_key not in self._no_gzip)
+
         headers = {
             "User-Agent": USER_AGENT,
             "Accept": "*/*",
-            "Accept-Encoding": "gzip",
+            "Accept-Encoding": "gzip" if use_gzip else "identity",
             "Referer": PLAYER_REFERER,
             "Origin": PLAYER_ORIGIN,
             "Connection": "keep-alive",
@@ -143,7 +149,9 @@ class PersistentFetcher:
             headers["Cookie"] = cookies
 
         last_exc = None
-        for attempt in range(attempts):
+        attempt = 0
+        gzip_retried = False
+        while attempt < attempts:
             conn = self._acquire(host, port, is_https)
             try:
                 conn.request("GET", path, headers=headers)
@@ -161,6 +169,13 @@ class PersistentFetcher:
                     conn.close()
                 except Exception:
                     pass
+                if status == 404 and use_gzip and not gzip_retried:
+                    use_gzip = False
+                    gzip_retried = True
+                    headers["Accept-Encoding"] = "identity"
+                    with self._lock:
+                        self._no_gzip.add(gzip_key)
+                    continue
                 last_exc = StreamError(f"HTTP {status} sur {path}")
                 if status == 403:
                     getattr(last_exc, "__dict__", {})["code"] = 403
@@ -170,8 +185,9 @@ class PersistentFetcher:
                     conn.close()
                 except Exception:
                     pass
-            if attempt + 1 < attempts:
-                time.sleep(0.1 * (attempt + 1))
+            attempt += 1
+            if attempt < attempts:
+                time.sleep(0.1 * attempt)
         raise last_exc or StreamError("Échec de téléchargement")
 
     def fetch_bytes(self, url, cookies="", attempts=4):
